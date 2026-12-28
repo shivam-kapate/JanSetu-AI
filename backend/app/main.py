@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.agents.predictive import run_scheduled_sla_check
 from app.config import get_settings
 from app.database import SessionLocal, engine, ensure_schema_and_rls
-from app.routers import auth, citizen, data, internal, officer
+from app.routers import auth, chat, citizen, data, internal, officer
 
 
 async def _sla_scheduler_loop(interval_seconds: int) -> None:
@@ -52,19 +52,30 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=settings.cors_origins_list,
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    origins = settings.cors_origins_list
+    if origins == ["*"]:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origin_regex=".*",
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
+    else:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=origins,
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
 
     app.include_router(auth.router)
     app.include_router(data.router)
     app.include_router(citizen.router)
     app.include_router(officer.router)
     app.include_router(internal.router)
+    app.include_router(chat.router)
     return app
 
 

@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.models import Category, Department
 from app.schemas import PolicyAgentOutput, SafetyScreenOutput
-from app.services.safety import run_safety_screen
+from app.services.safety import screen_safety
 
 
 def run_policy_agent(
@@ -17,7 +17,7 @@ def run_policy_agent(
 ) -> tuple[PolicyAgentOutput, SafetyScreenOutput]:
     """
     Agent 2: Policy — authoritative flags, SLA, department & assignee from DB + separate safety screen.
-    Enforces Safety Invariants 1-5.
+    Enforces Safety Invariants 1-5: DB policy + safety screen ALWAYS override LLM suggestions.
     """
     settings = get_settings()
     cat = db.query(Category).filter(Category.category_id == category_id).first()
@@ -29,10 +29,10 @@ def run_policy_agent(
     dept = db.query(Department).filter(Department.department_id == cat.responsible_department_id).first()
     dept_name = dept.department_name if dept else cat.responsible_department
 
-    safety = safety_override if safety_override is not None else run_safety_screen(raw_text)
+    safety = safety_override if safety_override is not None else screen_safety(raw_text)
 
     effective_sensitive = bool(cat.sensitive) or bool(safety.suspected_sensitive)
-    effective_identity_hiding = bool(cat.identity_hiding)
+    effective_identity_hiding = bool(cat.identity_hiding) or effective_sensitive
     safety_clear = (not safety.suspected_sensitive) and (not safety.ai_failed)
     upstream_ok = (not any_ai_failed) and (not safety.ai_failed)
 

@@ -141,6 +141,8 @@ class RagEvidenceItem(BaseModel):
 
 class RagAgentOutput(BaseModel):
     evidence: list[RagEvidenceItem] = Field(default_factory=list)
+    avg_historical_resolution_days: Optional[float] = None
+    historical_resolution_rate: Optional[float] = None
     reasoning: str = ""
     model_used: str = ""
     ai_failed: bool = False
@@ -350,6 +352,40 @@ class WorkOrderOut(BaseModel):
     last_error: Optional[str] = None
     created_at: datetime
     dispatched_at: Optional[datetime] = None
+
+
+# ---------- Chatbot ----------
+ChatLanguageInput = Literal["auto", "en", "hi", "mr"]
+ChatLanguageOut = Literal["en", "hi", "mr"]
+ChatIntent = Literal["TRACK_STATUS", "FILE_HELP", "SLA_INFO", "EMERGENCY_SAFETY", "GENERAL"]
+
+
+class ChatRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    message: str = Field(min_length=1, max_length=2000)
+    session_id: Optional[str] = Field(default=None, max_length=64)
+    language: ChatLanguageInput = "auto"
+
+
+class ChatResponse(BaseModel):
+    session_id: str
+    reply: str
+    language: ChatLanguageOut
+    intent: ChatIntent
+    suggested_actions: list[str] = Field(default_factory=list)
+    related_grievance_id: Optional[str] = None
+
+
+class ChatMessageOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: str
+    session_id: str
+    role: str
+    content: str
+    language: str
+    intent: Optional[str] = None
+    related_grievance_id: Optional[str] = None
+    created_at: datetime
 
 
 def serialize_grievance(g: Any) -> GrievanceOut:

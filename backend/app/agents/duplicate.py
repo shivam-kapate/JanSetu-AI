@@ -1,14 +1,18 @@
+import logging
 import math
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Sequence
 
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.models import Grievance, IncidentGroup
 from app.schemas import DuplicateAgentOutput
+
+
+logger = logging.getLogger(__name__)
 
 
 def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
@@ -35,7 +39,7 @@ def run_duplicate_agent(
     exclude_grievance_id: str | None = None,
 ) -> DuplicateAgentOutput:
     """
-    Agent 4: Duplicate — check live complaints matching similarity + locality + 7-day window.
+    Agent 4: Duplicate — check live non-closed complaints matching similarity + taluka/locality + 7-day window.
     Safety Invariant 7: Duplicates are only SUGGESTED; an officer confirms. Every grievance keeps its own ID.
     """
     settings = get_settings()
@@ -59,12 +63,26 @@ def run_duplicate_agent(
     norm_taluka = _norm(taluka)
     norm_locality = _norm(locality)
 
+    location_filters = []
     if norm_taluka:
-        q = q.filter(func.lower(Grievance.taluka) == norm_taluka)
+        location_filters.append(func.lower(Grievance.taluka) == norm_taluka)
     if norm_locality:
-        q = q.filter(func.lower(Grievance.locality) == norm_locality)
+        location_filters.append(func.lower(Grievance.locality) == norm_locality)
+    if location_filters:
+        q = q.filter(or_(*location_filters))
 
     candidates = q.all()
+    if norm_taluka and norm_locality:
+        # When both records carry locality, prefer matching locality; otherwise match taluka.
+        candidates = [
+            c
+            for c in candidates
+            if (
+                (_norm(c.locality) == norm_locality)
+                or ((not _norm(c.locality)) and _norm(c.taluka) == norm_taluka)
+            )
+        ]
+
     if not candidates:
         return DuplicateAgentOutput(
             is_duplicate_suggested=False,
@@ -132,8 +150,6 @@ def run_duplicate_agent(
     db.add(new_group)
     db.flush()
 
-    # Link matched existing ungrouped grievances to the suggested incident group
-    # without merging or modifying their individual IDs.
     for _, cand in matches:
         if not cand.incident_group_id:
             cand.incident_group_id = new_group.group_id
