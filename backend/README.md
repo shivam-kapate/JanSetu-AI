@@ -15,6 +15,9 @@ FastAPI + SQLAlchemy + Supabase PostgreSQL (`pgvector`) + Google Gemini + Groq W
 - **Agent 1 — Intake** (`app/agents/intake.py`): Processes text or `mr|hi|en` audio (via Groq Whisper) into a stored `IntakeDraft` with `english_summary`, structured fields, `missing_details`, and `confidence`. Re-runs on citizen edits before Policy runs.
 - **Fail-Safe**: Any AI/pipeline failure saves the grievance safely in `HUMAN_REVIEW` (never lost, never auto-resolved).
 - **Observability**: Every AI action writes an `AI_SYSTEM` row to `audit_logs`. Each grievance submission creates one public Langfuse trace (`langfuse_trace_url` stored on the grievance) with PII scrubbed (`scrub_pii`) and one child span per agent.
+- **Civic Chatbot** (`app/agents/chatbot.py`, `app/routers/chat.py`):
+  - `POST /api/chat` (`{message, session_id?, language: "auto|en|hi|mr"}`) — optional Bearer auth; multilingual (`en`/`hi`/`Hinglish`/`mr`), grounded in live PostgreSQL grievances/categories/SLAs, emergency-first (`112`, `100`, `181`, `1098`), 15s timeout with rule-based fallback, persisted to `chat_messages`, and PII-scrubbed in Langfuse.
+  - `GET /api/chat/history/{session_id}` — returns recent chat turns for the session.
 
 ## Setup
 

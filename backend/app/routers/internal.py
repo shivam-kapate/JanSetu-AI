@@ -2,6 +2,7 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -77,19 +78,35 @@ def internal_sla_check(
 
 
 @router.get("/health")
-def health_check(db: Session = Depends(get_db)) -> dict[str, Any]:
+def health_check(db: Session = Depends(get_db)) -> JSONResponse:
     settings = get_settings()
-    db.execute(text("SELECT 1"))
-    pgvector_ready = False
-    if db.bind is not None and db.bind.dialect.name == "postgresql":
-        row = db.execute(
-            text("SELECT 1 FROM pg_extension WHERE extname = 'vector'")
-        ).fetchone()
-        pgvector_ready = row is not None
-    return {
-        "status": "ok",
-        "database": "connected",
-        "pgvector": pgvector_ready,
-        "gemini_model": settings.GEMINI_MODEL,
-        "embedding_model": settings.EMBEDDING_MODEL,
-    }
+    try:
+        db.execute(text("SELECT 1"))
+        pgvector_ready = False
+        if db.bind is not None and db.bind.dialect.name == "postgresql":
+            row = db.execute(
+                text("SELECT 1 FROM pg_extension WHERE extname = 'vector'")
+            ).fetchone()
+            pgvector_ready = row is not None
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={
+                "status": "ok",
+                "database": "connected",
+                "pgvector": pgvector_ready,
+                "gemini_model": settings.GEMINI_MODEL,
+                "embedding_model": settings.EMBEDDING_MODEL,
+            },
+        )
+    except Exception as exc:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "status": "degraded",
+                "database": "disconnected",
+                "pgvector": False,
+                "gemini_model": settings.GEMINI_MODEL,
+                "embedding_model": settings.EMBEDDING_MODEL,
+                "detail": str(exc)[:200],
+            },
+        )

@@ -1,6 +1,9 @@
+import logging
 import uuid
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.agents.action import run_action_agent
@@ -10,8 +13,39 @@ from app.agents.policy import run_policy_agent
 from app.agents.predictive import run_predictive_agent
 from app.agents.rag import run_rag_agent
 from app.models import AuditLog, Category, Department, Grievance, IntakeDraft, Notification, User
-from app.observability import TraceSession, scrub_text
-from app.schemas import GrievanceEdits, PolicyAgentOutput, RagAgentOutput
+from app.schemas import (
+    ActionAgentOutput,
+    DuplicateAgentOutput,
+    GrievanceEdits,
+    IntakeAgentOutput,
+    PolicyAgentOutput,
+    PredictiveAgentOutput,
+    RagAgentOutput,
+    SafetyScreenOutput,
+)
+from app.services.observability import TraceSession
+from app.services.safety import scrub_text
+
+
+logger = logging.getLogger(__name__)
+
+
+class PipelineContext(BaseModel):
+    """Typed context passed sequentially through the 6-agent pipeline."""
+
+    grievance_id: str
+    draft_id: str
+    citizen_id: str
+    language: str = "en"
+    intake: Optional[IntakeAgentOutput] = None
+    query_embedding: Optional[list[float]] = None
+    rag: Optional[RagAgentOutput] = None
+    duplicate: Optional[DuplicateAgentOutput] = None
+    safety: Optional[SafetyScreenOutput] = None
+    policy: Optional[PolicyAgentOutput] = None
+    predictive: Optional[PredictiveAgentOutput] = None
+    action: Optional[ActionAgentOutput] = None
+    errors: list[str] = Field(default_factory=list)
 
 
 def _write_ai_log(
@@ -49,12 +83,22 @@ def submit_grievance_pipeline(
     edits: GrievanceEdits,
 ) -> Grievance:
     """
-    Plain Python orchestrator executing agents in strict order after citizen confirms:
-      3 (RAG) -> 4 (Duplicate) -> 2 (Policy) -> 5 (Predictive) -> 6 (Action)
-    Fail-safe: if any AI call or downstream agent fails, always save the grievance in HUMAN_REVIEW.
+    Plain Python orchestrator executing agents strictly one-by-one after citizen confirms:
+      Step 1 -> Agent 3: RAG
+      Step 2 -> Agent 4: Duplicate
+      Step 3 -> Agent 2: Policy & Safety
+      Step 4 -> Agent 5: Predictive
+      Step 5 -> Agent 6: Action
+    Fail-safe: if any AI call or downstream agent fails, always save safely in HUMAN_REVIEW.
     """
     grievance_id = f"GRV-{uuid.uuid4().hex[:10].upper()}"
     now = datetime.now(timezone.utc)
+    ctx = PipelineContext(
+        grievance_id=grievance_id,
+        draft_id=draft.draft_id,
+        citizen_id=citizen.id,
+        language=draft.language,
+    )
 
     with TraceSession(
         grievance_id=grievance_id,
@@ -62,9 +106,9 @@ def submit_grievance_pipeline(
         known_contacts=[citizen.email, citizen.contact or ""],
     ) as trace:
         try:
-            # Re-assess intake on server after edits (client never controls flags or confidence)
-            with trace.agent_span("IntakeConfirm", {"draft_id": draft.draft_id}) as span_out:
-                intake = reassess_draft_with_edits(
+            # Re-assess Agent 1 Intake on server after citizen edits
+            with trace.agent_span("agent_1_intake", {"draft_id": draft.draft_id}) as span_out:
+                ctx.intake = reassess_draft_with_edits(
                     db,
                     draft,
                     edited_description=edits.description,
@@ -73,92 +117,119 @@ def submit_grievance_pipeline(
                 )
                 span_out.update(
                     {
-                        "category_id": intake.category_id,
-                        "confidence": intake.confidence,
-                        "ai_failed": intake.ai_failed,
+                        "category_id": ctx.intake.category_id,
+                        "confidence": ctx.intake.confidence,
+                        "ai_failed": ctx.intake.ai_failed,
                     }
                 )
 
-            # 3. RAG Agent (top 3 similar historical cases, evidence only)
+            # Step 1 -> Agent 3: RAG (isolated fail-safe)
             rag_query = (
-                f"{intake.english_summary}. Category: {intake.category_name} - {intake.subcategory}. "
-                f"Taluka: {intake.taluka or ''}. Locality: {intake.locality or ''}."
+                f"{ctx.intake.english_summary}. {ctx.intake.original_text}. "
+                f"Category: {ctx.intake.category_name} - {ctx.intake.subcategory}. "
+                f"Taluka: {ctx.intake.taluka or ''}. Locality: {ctx.intake.locality or ''}."
             )
             with trace.agent_span(
-                "RAG",
-                {"category_id": intake.category_id, "summary": intake.english_summary},
+                "agent_3_rag",
+                {"category_id": ctx.intake.category_id, "summary": ctx.intake.english_summary},
             ) as span_out:
-                rag_out, query_vec = run_rag_agent(db, query_text=rag_query, top_k=3)
+                try:
+                    ctx.rag, ctx.query_embedding = run_rag_agent(db, query_text=rag_query, top_k=3)
+                except Exception as rag_exc:
+                    logger.warning("Agent 3 (RAG) failed cleanly: %s", rag_exc)
+                    ctx.errors.append(f"RAG: {rag_exc}")
+                    ctx.rag = RagAgentOutput(
+                        evidence=[],
+                        reasoning=f"RAG isolated fallback: {rag_exc}",
+                        model_used="rag-fallback",
+                        ai_failed=True,
+                    )
+                    ctx.query_embedding = None
                 span_out.update(
                     {
-                        "evidence_count": len(rag_out.evidence),
-                        "ai_failed": rag_out.ai_failed,
+                        "evidence_count": len(ctx.rag.evidence),
+                        "ai_failed": ctx.rag.ai_failed,
                     }
                 )
 
-            # 4. Duplicate Agent (live complaints, similarity + locality + 7 days; suggest only)
+            # Step 2 -> Agent 4: Duplicate (isolated fail-safe)
             with trace.agent_span(
-                "Duplicate",
-                {"taluka": intake.taluka, "locality": intake.locality},
+                "agent_4_duplicate",
+                {"taluka": ctx.intake.taluka, "locality": ctx.intake.locality},
             ) as span_out:
-                dup_out = run_duplicate_agent(
-                    db,
-                    query_embedding=query_vec,
-                    category_id=intake.category_id,
-                    category_name=intake.category_name,
-                    taluka=intake.taluka,
-                    locality=intake.locality,
-                )
+                try:
+                    ctx.duplicate = run_duplicate_agent(
+                        db,
+                        query_embedding=ctx.query_embedding,
+                        category_id=ctx.intake.category_id,
+                        category_name=ctx.intake.category_name,
+                        taluka=ctx.intake.taluka,
+                        locality=ctx.intake.locality,
+                    )
+                except Exception as dup_exc:
+                    logger.warning("Agent 4 (Duplicate) failed cleanly: %s", dup_exc)
+                    ctx.errors.append(f"Duplicate: {dup_exc}")
+                    ctx.duplicate = DuplicateAgentOutput(
+                        is_duplicate_suggested=False,
+                        reasoning=f"Duplicate check isolated fallback: {dup_exc}",
+                        model_used="duplicate-fallback",
+                        ai_failed=True,
+                    )
                 span_out.update(
                     {
-                        "is_duplicate_suggested": dup_out.is_duplicate_suggested,
-                        "incident_group_id": dup_out.incident_group_id,
-                        "max_similarity": dup_out.max_similarity,
+                        "is_duplicate_suggested": ctx.duplicate.is_duplicate_suggested,
+                        "incident_group_id": ctx.duplicate.incident_group_id,
+                        "max_similarity": ctx.duplicate.max_similarity,
                     }
                 )
 
-            # 2. Policy Agent (DB rules + separate safety screen on raw text)
-            any_ai_failed = bool(intake.ai_failed or rag_out.ai_failed or dup_out.ai_failed)
+            # Step 3 -> Agent 2: Policy & Safety
+            any_ai_failed = bool(
+                ctx.intake.ai_failed
+                or ctx.rag.ai_failed
+                or ctx.duplicate.ai_failed
+                or ctx.errors
+            )
             with trace.agent_span(
-                "Policy",
-                {"category_id": intake.category_id, "raw_text": intake.original_text},
+                "agent_2_policy",
+                {"category_id": ctx.intake.category_id, "raw_text": ctx.intake.original_text},
             ) as span_out:
-                policy_out, safety_out = run_policy_agent(
+                ctx.policy, ctx.safety = run_policy_agent(
                     db,
-                    category_id=intake.category_id,
-                    raw_text=intake.original_text,
-                    confidence=intake.confidence,
+                    category_id=ctx.intake.category_id,
+                    raw_text=ctx.intake.original_text,
+                    confidence=ctx.intake.confidence,
                     any_ai_failed=any_ai_failed,
                 )
                 span_out.update(
                     {
-                        "policy_decision": policy_out.policy_decision,
-                        "sensitive": policy_out.sensitive,
-                        "identity_hiding": policy_out.identity_hiding,
-                        "safety_screen_flagged": policy_out.safety_screen_flagged,
+                        "policy_decision": ctx.policy.policy_decision,
+                        "sensitive": ctx.policy.sensitive,
+                        "identity_hiding": ctx.policy.identity_hiding,
+                        "safety_screen_flagged": ctx.policy.safety_screen_flagged,
                     }
                 )
 
-            # 5. Predictive Agent (priority, SLA due at, SLA risk, recurrence)
+            # Step 4 -> Agent 5: Predictive
             with trace.agent_span(
-                "Predictive",
-                {"category_id": intake.category_id, "urgency": intake.urgency},
+                "agent_5_predictive",
+                {"category_id": ctx.intake.category_id, "urgency": ctx.intake.urgency},
             ) as span_out:
-                pred_out = run_predictive_agent(
+                ctx.predictive = run_predictive_agent(
                     db,
-                    category_id=intake.category_id,
-                    taluka=intake.taluka,
-                    urgency=intake.urgency,
-                    affected_population=intake.affected_population,
-                    sensitive=policy_out.sensitive,
-                    sla_days=policy_out.sla_days,
+                    category_id=ctx.intake.category_id,
+                    taluka=ctx.intake.taluka,
+                    urgency=ctx.intake.urgency,
+                    affected_population=ctx.intake.affected_population,
+                    sensitive=ctx.policy.sensitive,
+                    sla_days=ctx.policy.sla_days,
                     created_at=now,
                 )
                 span_out.update(
                     {
-                        "priority_score": pred_out.priority_score,
-                        "sla_risk_level": pred_out.sla_risk_level,
-                        "recurrence_count": pred_out.recurrence_count,
+                        "priority_score": ctx.predictive.priority_score,
+                        "sla_risk_level": ctx.predictive.sla_risk_level,
+                        "recurrence_count": ctx.predictive.recurrence_count,
                     }
                 )
 
@@ -170,94 +241,100 @@ def submit_grievance_pipeline(
                 complainant_name=citizen.name,
                 complainant_contact=citizen.contact or citizen.email,
                 status="SUBMITTED",
-                category_id=intake.category_id,
-                category_name=intake.category_name,
-                subcategory=intake.subcategory,
-                department_id=policy_out.department_id,
-                department_name=policy_out.department_name,
-                assignee=policy_out.assignee,
-                ai_summary=intake.english_summary,
-                original_text=intake.original_text,
+                category_id=ctx.intake.category_id,
+                category_name=ctx.intake.category_name,
+                subcategory=ctx.intake.subcategory,
+                department_id=ctx.policy.department_id,
+                department_name=ctx.policy.department_name,
+                assignee=ctx.policy.assignee,
+                ai_summary=ctx.intake.english_summary,
+                original_text=ctx.intake.original_text,
                 language=draft.language,
-                taluka=intake.taluka,
-                locality=intake.locality,
-                urgency=intake.urgency,
-                sentiment=intake.sentiment,
-                affected_population=intake.affected_population,
-                confidence=intake.confidence,
-                priority_score=pred_out.priority_score,
-                policy_decision=policy_out.policy_decision,
-                policy_reason=policy_out.policy_reason,
-                sensitive=policy_out.sensitive,
-                identity_hiding=policy_out.identity_hiding,
-                safety_screen_flagged=policy_out.safety_screen_flagged,
-                safety_screen_reason=policy_out.safety_screen_reason,
-                sla_due_at=pred_out.sla_due_at,
-                sla_risk_level=pred_out.sla_risk_level,
-                recurrence_count=pred_out.recurrence_count,
-                incident_group_id=dup_out.incident_group_id,
-                rag_evidence=[item.model_dump() for item in rag_out.evidence],
+                taluka=ctx.intake.taluka,
+                locality=ctx.intake.locality,
+                urgency=ctx.intake.urgency,
+                sentiment=ctx.intake.sentiment,
+                affected_population=ctx.intake.affected_population,
+                confidence=ctx.intake.confidence,
+                priority_score=ctx.predictive.priority_score,
+                policy_decision=ctx.policy.policy_decision,
+                policy_reason=ctx.policy.policy_reason,
+                sensitive=ctx.policy.sensitive,
+                identity_hiding=ctx.policy.identity_hiding,
+                safety_screen_flagged=ctx.policy.safety_screen_flagged,
+                safety_screen_reason=ctx.policy.safety_screen_reason,
+                sla_due_at=ctx.predictive.sla_due_at,
+                sla_risk_level=ctx.predictive.sla_risk_level,
+                recurrence_count=ctx.predictive.recurrence_count,
+                incident_group_id=ctx.duplicate.incident_group_id,
+                rag_evidence=[item.model_dump() for item in ctx.rag.evidence],
                 status_history=[],
                 langfuse_trace_id=trace.trace_id,
                 langfuse_trace_url=trace.trace_url,
-                embedding=query_vec,
+                embedding=ctx.query_embedding,
                 created_at=now,
                 updated_at=now,
             )
             db.add(grievance)
             db.flush()
 
-            # 6. Action Agent (assign, status, work order webhook, notifications)
+            # Step 5 -> Agent 6: Action
             with trace.agent_span(
-                "Action",
-                {"policy_decision": policy_out.policy_decision, "department_id": policy_out.department_id},
+                "agent_6_action",
+                {
+                    "policy_decision": ctx.policy.policy_decision,
+                    "department_id": ctx.policy.department_id,
+                },
             ) as span_out:
-                action_out = run_action_agent(
+                ctx.action = run_action_agent(
                     db,
                     grievance=grievance,
-                    policy=policy_out,
-                    rag=rag_out,
+                    policy=ctx.policy,
+                    rag=ctx.rag,
                 )
                 span_out.update(
                     {
-                        "status": action_out.status,
-                        "work_order_id": action_out.work_order_id,
-                        "webhook_dispatched": action_out.webhook_dispatched,
+                        "status": ctx.action.status,
+                        "work_order_id": ctx.action.work_order_id,
+                        "webhook_dispatched": ctx.action.webhook_dispatched,
                     }
                 )
 
-            # Write AI_SYSTEM audit log rows for every AI action
+            # Audit logs for every agent step
             _write_ai_log(
                 db,
                 grievance_id=grievance.id,
                 agent_name="Intake",
                 action="INTAKE_CLASSIFIED",
-                model=intake.model_used,
-                confidence=intake.confidence,
-                reasoning=intake.reasoning or "Classified grievance intake",
-                details={"category_id": intake.category_id, "ai_failed": intake.ai_failed},
+                model=ctx.intake.model_used,
+                confidence=ctx.intake.confidence,
+                reasoning=ctx.intake.reasoning or "Classified grievance intake",
+                details={"category_id": ctx.intake.category_id, "ai_failed": ctx.intake.ai_failed},
             )
             _write_ai_log(
                 db,
                 grievance_id=grievance.id,
                 agent_name="RAG",
                 action="RAG_EVIDENCE_RETRIEVED",
-                model=rag_out.model_used,
+                model=ctx.rag.model_used,
                 confidence=None,
-                reasoning=rag_out.reasoning,
-                details={"case_ids": [e.case_id for e in rag_out.evidence]},
+                reasoning=ctx.rag.reasoning,
+                details={
+                    "case_ids": [e.case_id for e in ctx.rag.evidence],
+                    "avg_historical_resolution_days": ctx.rag.avg_historical_resolution_days,
+                },
             )
             _write_ai_log(
                 db,
                 grievance_id=grievance.id,
                 agent_name="Duplicate",
                 action="DUPLICATE_CHECKED",
-                model=dup_out.model_used,
-                confidence=dup_out.max_similarity,
-                reasoning=dup_out.reasoning,
+                model=ctx.duplicate.model_used,
+                confidence=ctx.duplicate.max_similarity,
+                reasoning=ctx.duplicate.reasoning,
                 details={
-                    "incident_group_id": dup_out.incident_group_id,
-                    "matched_ids": dup_out.matched_grievance_ids,
+                    "incident_group_id": ctx.duplicate.incident_group_id,
+                    "matched_ids": ctx.duplicate.matched_grievance_ids,
                 },
             )
             _write_ai_log(
@@ -265,13 +342,13 @@ def submit_grievance_pipeline(
                 grievance_id=grievance.id,
                 agent_name="SafetyScreen",
                 action="SAFETY_SCREEN_EVALUATED",
-                model=safety_out.model_used,
+                model=ctx.safety.model_used,
                 confidence=None,
-                reasoning=safety_out.reason,
+                reasoning=ctx.safety.reason,
                 details={
-                    "suspected_sensitive": safety_out.suspected_sensitive,
-                    "keyword_hits": safety_out.keyword_hits,
-                    "llm_flagged": safety_out.llm_flagged,
+                    "suspected_sensitive": ctx.safety.suspected_sensitive,
+                    "keyword_hits": ctx.safety.keyword_hits,
+                    "llm_flagged": ctx.safety.llm_flagged,
                 },
             )
             _write_ai_log(
@@ -279,22 +356,22 @@ def submit_grievance_pipeline(
                 grievance_id=grievance.id,
                 agent_name="Policy",
                 action="POLICY_DECIDED",
-                model=policy_out.model_used,
-                confidence=policy_out.confidence,
-                reasoning=policy_out.policy_reason,
-                details={"policy_decision": policy_out.policy_decision},
+                model=ctx.policy.model_used,
+                confidence=ctx.policy.confidence,
+                reasoning=ctx.policy.policy_reason,
+                details={"policy_decision": ctx.policy.policy_decision},
             )
             _write_ai_log(
                 db,
                 grievance_id=grievance.id,
                 agent_name="Predictive",
                 action="PRIORITY_AND_SLA_COMPUTED",
-                model=pred_out.model_used,
+                model=ctx.predictive.model_used,
                 confidence=None,
-                reasoning=pred_out.reasoning,
+                reasoning=ctx.predictive.reasoning,
                 details={
-                    "priority_score": pred_out.priority_score,
-                    "sla_risk_level": pred_out.sla_risk_level,
+                    "priority_score": ctx.predictive.priority_score,
+                    "sla_risk_level": ctx.predictive.sla_risk_level,
                 },
             )
             _write_ai_log(
@@ -302,13 +379,13 @@ def submit_grievance_pipeline(
                 grievance_id=grievance.id,
                 agent_name="Action",
                 action="ACTION_EXECUTED",
-                model=action_out.model_used,
-                confidence=policy_out.confidence,
-                reasoning=action_out.reasoning,
+                model=ctx.action.model_used,
+                confidence=ctx.policy.confidence,
+                reasoning=ctx.action.reasoning,
                 details={
-                    "status": action_out.status,
-                    "work_order_id": action_out.work_order_id,
-                    "webhook_dispatched": action_out.webhook_dispatched,
+                    "status": ctx.action.status,
+                    "work_order_id": ctx.action.work_order_id,
+                    "webhook_dispatched": ctx.action.webhook_dispatched,
                 },
             )
 
@@ -328,8 +405,8 @@ def submit_grievance_pipeline(
             return grievance
 
         except Exception as exc:
-            # FAILURES: if any AI call or pipeline step fails, NEVER lose the complaint,
-            # NEVER auto-resolve it — save safely in HUMAN_REVIEW!
+            # Mandatory fail-safe: NEVER lose a citizen's complaint, NEVER return 500 on AI failure
+            logger.exception("Pipeline failed for draft %s; routing to HUMAN_REVIEW", draft.draft_id)
             db.rollback()
             fallback_cat = (
                 db.query(Category).filter(Category.category_id == (draft.category_id or "C028")).first()
